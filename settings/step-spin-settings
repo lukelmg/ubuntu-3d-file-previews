@@ -1,0 +1,159 @@
+#!/usr/bin/python3
+"""Settings for rotating STEP and STL previews in GNOME Files (GTK 4 and libadwaita)."""
+import shutil
+from pathlib import Path
+
+import gi
+
+gi.require_version('Gtk', '4.0')
+gi.require_version('Adw', '1')
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = 'io.github.lukelmg.StepSpin.Settings'
+SCHEMA = 'io.github.lukelmg.StepSpin'
+CACHE = Path(GLib.get_user_cache_dir()) / 'step-spin'
+DEFAULTS = ('enabled', 'resolution', 'frame-rate', 'ambient-occlusion', 'model-color', 'max-file-size-mb',
+            'cache-limit-mb')
+
+
+def cache_bytes():
+    if not CACHE.exists():
+        return 0
+    return sum(p.stat().st_size for p in CACHE.rglob('*') if p.is_file())
+
+
+def megabytes(size):
+    return f'{size / (1024 * 1024):.1f} MB' if size else 'Empty'
+
+
+class Window(Adw.PreferencesWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title='ubuntu-3d-file-previews', default_width=520, default_height=640,
+                         search_enabled=False)
+        self.settings = Gio.Settings.new(SCHEMA)
+        page = Adw.PreferencesPage(icon_name='preferences-system-symbolic')
+        self.add(page)
+
+        previews = Adw.PreferencesGroup(title='Previews')
+        page.add(previews)
+        previews.add(self.switch('Rotating previews', 'Show STEP and STL models as turning previews', 'enabled'))
+        self.combo(previews, 'Resolution', 'Size of each preview frame', 'resolution', [256, 512], '{} px')
+        self.combo(previews, 'Frame rate', 'Playback speed while a preview turns', 'frame-rate', [30, 60],
+                   '{} fps')
+        previews.add(self.switch('Ambient occlusion', 'Darken gaps and corners. Changing this renders again',
+                                 'ambient-occlusion'))
+        previews.add(self.color_row())
+
+        limits = Adw.PreferencesGroup(title='Limits')
+        page.add(limits)
+        self.spin(limits, 'Largest file', 'Larger files use the normal file icon', 'max-file-size-mb', 16, 512, 16,
+                  'MB')
+        self.spin(limits, 'Image cache size', 'Oldest preview images are removed past this size',
+                  'cache-limit-mb', 128, 4096, 128, 'MB')
+
+        storage = Adw.PreferencesGroup(title='Storage')
+        page.add(storage)
+        self.usage = Adw.ActionRow(title='Preview images', subtitle=megabytes(cache_bytes()))
+        clear = Gtk.Button(label='Clear', valign=Gtk.Align.CENTER, css_classes=['destructive-action'])
+        clear.connect('clicked', self.confirm_clear)
+        self.usage.add_suffix(clear)
+        storage.add(self.usage)
+
+        reset_group = Adw.PreferencesGroup()
+        page.add(reset_group)
+        reset = Gtk.Button(label='Restore Defaults', valign=Gtk.Align.CENTER)
+        reset.connect('clicked', self.restore_defaults)
+        row = Adw.ActionRow(title='Restore defaults', subtitle='Reset every setting on this page')
+        row.add_suffix(reset)
+        reset_group.add(row)
+
+    def color_row(self):
+        row = Adw.ActionRow(title='Model color', subtitle='Color of the rotating models')
+        self.color_button = Gtk.ColorDialogButton(dialog=Gtk.ColorDialog(), valign=Gtk.Align.CENTER)
+        self.color_button.connect('notify::rgba', self.on_color_changed)
+        self.sync_color()
+        system = Gtk.Button(label='System', valign=Gtk.Align.CENTER, tooltip_text='Use the system accent color')
+        system.connect('clicked', lambda _b: self.settings.set_string('model-color', ''))
+        self.settings.connect('changed::model-color', lambda *_: self.sync_color())
+        row.add_suffix(system)
+        row.add_suffix(self.color_button)
+        return row
+
+    def sync_color(self):
+        """Show the stored color without writing it back to GSettings."""
+        text = self.settings.get_string('model-color')
+        color = Gdk.RGBA()
+        self.syncing_color = True
+        try:
+            if text and color.parse(text):
+                self.color_button.set_rgba(color)
+                self.color_button.set_tooltip_text(text)
+            else:
+                self.color_button.set_rgba(Adw.StyleManager.get_default().get_accent_color_rgba())
+                self.color_button.set_tooltip_text('System accent')
+        finally:
+            self.syncing_color = False
+
+    def on_color_changed(self, button, _param):
+        if getattr(self, 'syncing_color', False):
+            return
+        c = button.get_rgba()
+        hex_value = '#{:02x}{:02x}{:02x}'.format(round(c.red * 255), round(c.green * 255), round(c.blue * 255))
+        if hex_value != self.settings.get_string('model-color'):
+            self.settings.set_string('model-color', hex_value)
+
+    def switch(self, title, subtitle, key):
+        row = Adw.SwitchRow(title=title, subtitle=subtitle)
+        self.settings.bind(key, row, 'active', Gio.SettingsBindFlags.DEFAULT)
+        return row
+
+    def combo(self, group, title, subtitle, key, values, template):
+        row = Adw.ComboRow(title=title, subtitle=subtitle,
+                           model=Gtk.StringList.new([template.format(v) for v in values]))
+        row.set_selected(values.index(self.settings.get_int(key)) if self.settings.get_int(key) in values else 0)
+        row.connect('notify::selected', lambda r, _: self.settings.set_int(key, values[r.get_selected()]))
+        group.add(row)
+
+    def spin(self, group, title, subtitle, key, low, high, step, unit):
+        row = Adw.SpinRow(title=title, subtitle=subtitle,
+                          adjustment=Gtk.Adjustment(lower=low, upper=high, step_increment=step,
+                                                    page_increment=step * 4, value=self.settings.get_int(key)))
+        row.set_digits(0)
+        row.set_tooltip_text(unit)
+        row.set_suffix_text(unit) if hasattr(row, 'set_suffix_text') else None
+        row.connect('notify::value', lambda r, _: self.settings.set_int(key, int(r.get_value())))
+        group.add(row)
+
+    def confirm_clear(self, _button):
+        dialog = Adw.MessageDialog(transient_for=self, heading='Clear preview images?',
+                                   body='Previews are rebuilt the next time a folder is shown.')
+        dialog.add_response('cancel', 'Cancel')
+        dialog.add_response('clear', 'Clear')
+        dialog.set_response_appearance('clear', Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.connect('response', self.on_clear_response)
+        dialog.present()
+
+    def on_clear_response(self, _dialog, response):
+        if response != 'clear':
+            return
+        shutil.rmtree(CACHE, ignore_errors=True)
+        self.usage.set_subtitle(megabytes(cache_bytes()))
+        self.add_toast(Adw.Toast(title='Preview images cleared'))
+
+    def restore_defaults(self, _button):
+        for key in DEFAULTS:
+            self.settings.reset(key)
+        self.add_toast(Adw.Toast(title='Defaults restored'))
+
+
+class Application(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+
+    def do_activate(self):
+        window = self.props.active_window or Window(self)
+        window.present()
+
+
+if __name__ == '__main__':
+    raise SystemExit(Application().run(None))

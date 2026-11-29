@@ -1,0 +1,12 @@
+[Unit]
+Description=STEP thumbnail renderer
+
+[Service]
+Type=simple
+ExecStart=@VENV@/bin/python @DATA@/render-service.py --serve
+Environment=__GL_SYNC_TO_VBLANK=0
+Restart=on-failure
+RestartSec=1
+
+[Install]
+WantedBy=default.target

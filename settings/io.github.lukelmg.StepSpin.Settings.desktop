@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ubuntu-3d-file-previews
+Comment=Settings for STEP and STL previews in Files
+Exec=@BIN@/step-spin-settings
+Icon=preferences-system
+Terminal=false
+Categories=GNOME;GTK;Settings;
+Keywords=STEP;STL;CAD;preview;thumbnail;
+StartupNotify=true

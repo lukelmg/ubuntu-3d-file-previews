@@ -1,0 +1,996 @@
+diff --git a/src/meson.build b/src/meson.build
+index 128ad44..2011d81 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -131,6 +131,10 @@ libnautilus_sources = [
+   'nautilus-icon-names.h',
+   'nautilus-image.c',
+   'nautilus-image.h',
++  'nautilus-step-thumbnail.c',
++  'nautilus-step-thumbnail.h',
++  'nautilus-step-render-client.c',
++  'nautilus-step-render-client.h',
+   'nautilus-internal-place-file.c',
+   'nautilus-internal-place-file.h',
+   'nautilus-keyfile-metadata.c',
+@@ -272,6 +276,7 @@ libnautilus_sources = [
+ ]
+ 
+ nautilus_deps = [
++  dependency('libzstd'),
+   cloudproviders,
+   config_h,
+   gio_unix,
+diff --git a/src/nautilus-image.c b/src/nautilus-image.c
+index 902a255..8ad3513 100644
+--- a/src/nautilus-image.c
++++ b/src/nautilus-image.c
+@@ -16,6 +16,7 @@
+ #include "nautilus-icon-info.h"
+ #include "nautilus-mime-actions.h"
+ #include "nautilus-scheme.h"
++#include "nautilus-step-thumbnail.h"
+ #include "nautilus-thumbnails.h"
+ #include "nautilus-ui-utilities.h"
+ 
+@@ -29,6 +30,11 @@ struct _NautilusImage
+     gint size;
+     GFile *source;
+     GdkTexture *texture;
++    gboolean is_step_atlas;
++    guint step_tick;
++    guint step_frame;
++    gboolean step_ready;
++    GCancellable *step_cancellable;
+     guint64 source_mtime;
+     gchar *source_content_type;
+     GdkPaintable *fallback_paintable;
+@@ -56,6 +62,104 @@ static void
+ nautilus_image_set_texture (NautilusImage *self,
+                             GdkTexture    *texture);
+ 
++static gboolean
++step_animation_tick (GtkWidget *widget,
++                      GdkFrameClock *clock,
++                      gpointer data)
++{
++    NautilusImage *self = NAUTILUS_IMAGE (widget);
++    guint frame = nautilus_step_thumbnail_frame_at_time (gdk_frame_clock_get_frame_time (clock));
++
++    if (frame != self->step_frame)
++    {
++        self->step_frame = frame;
++        gtk_widget_queue_draw (widget);
++    }
++    return G_SOURCE_CONTINUE;
++}
++
++static void
++step_thumbnail_ready (GObject *source_object,
++                       GAsyncResult *result,
++                       gpointer user_data)
++{
++    GWeakRef *weak = user_data;
++    g_autoptr (NautilusImage) self = g_weak_ref_get (weak);
++    g_weak_ref_clear (weak);
++    g_free (weak);
++    g_autoptr (GError) error = NULL;
++    g_autoptr (GdkTexture) texture = nautilus_step_thumbnail_load_finish (result, &error);
++
++    /* A recycled or disposed cell must never receive an earlier file's frames. */
++    if (self == NULL ||
++        g_task_get_cancellable (G_TASK (result)) != self->step_cancellable ||
++        g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++    {
++        return;
++    }
++    g_clear_object (&self->step_cancellable);
++    self->is_loading_attributes = FALSE;
++    g_clear_error (&self->error);
++    self->error = g_steal_pointer (&error);
++    if (texture != NULL)
++    {
++        self->is_step_atlas = TRUE;
++        nautilus_image_set_texture (self, texture);
++        self->step_tick = gtk_widget_add_tick_callback (GTK_WIDGET (self), step_animation_tick, NULL, NULL);
++    }
++    else
++    {
++        gtk_widget_queue_draw (GTK_WIDGET (self));
++    }
++}
++
++static void
++start_step_thumbnail (NautilusImage *self)
++{
++    if (!self->step_ready || self->texture != NULL ||
++        self->step_cancellable != NULL || self->error != NULL ||
++        !gtk_widget_get_mapped (GTK_WIDGET (self)))
++    {
++        return;
++    }
++    GWeakRef *weak = g_new0 (GWeakRef, 1);
++    g_weak_ref_init (weak, self);
++    self->step_cancellable = g_cancellable_new ();
++    nautilus_step_thumbnail_load_async (self->source, self->step_cancellable,
++                                        step_thumbnail_ready, weak);
++}
++
++static void
++stop_step_thumbnail (NautilusImage *self)
++{
++    g_cancellable_cancel (self->step_cancellable);
++    g_clear_object (&self->step_cancellable);
++    if (self->step_tick != 0)
++    {
++        gtk_widget_remove_tick_callback (GTK_WIDGET (self), self->step_tick);
++        self->step_tick = 0;
++    }
++    if (self->is_step_atlas)
++    {
++        self->is_step_atlas = FALSE;
++        nautilus_image_set_texture (self, NULL);
++    }
++}
++
++static void
++real_map (GtkWidget *widget)
++{
++    GTK_WIDGET_CLASS (nautilus_image_parent_class)->map (widget);
++    start_step_thumbnail (NAUTILUS_IMAGE (widget));
++}
++
++static void
++real_unmap (GtkWidget *widget)
++{
++    stop_step_thumbnail (NAUTILUS_IMAGE (widget));
++    GTK_WIDGET_CLASS (nautilus_image_parent_class)->unmap (widget);
++}
++
+ /* Global cache for all images. Maps GFile => GdkTexture */
+ static NautilusHashQueue *thumbnail_cache;
+ 
+@@ -406,6 +510,13 @@ file_info_ready_callback (GObject      *source_object,
+         self->source_content_type = g_strdup ("application/octet-stream");
+     }
+ 
++    if (nautilus_step_thumbnail_enabled () && nautilus_step_thumbnail_supports (self->source))
++    {
++        self->step_ready = TRUE;
++        start_step_thumbnail (self);
++        return;
++    }
++
+     /* Look in nautilus's thumbnail cache */
+     if (cache_item != NULL &&
+         cache_item->mtime == self->source_mtime)
+@@ -539,11 +650,13 @@ nautilus_image_set_texture (NautilusImage *self,
+ 
+         if (texture != NULL)
+         {
+-            gtk_widget_add_css_class (GTK_WIDGET (self), "thumbnail");
++            gtk_widget_add_css_class (GTK_WIDGET (self), self->is_step_atlas ? "step-thumbnail" : "thumbnail");
++            gtk_widget_remove_css_class (GTK_WIDGET (self), self->is_step_atlas ? "thumbnail" : "step-thumbnail");
+         }
+         else
+         {
+             gtk_widget_remove_css_class (GTK_WIDGET (self), "thumbnail");
++            gtk_widget_remove_css_class (GTK_WIDGET (self), "step-thumbnail");
+         }
+     }
+ }
+@@ -607,6 +720,10 @@ nautilus_image_set_source (NautilusImage *self,
+     }
+ 
+     g_set_object (&self->source, source);
++    stop_step_thumbnail (self);
++    self->step_ready = FALSE;
++    self->is_step_atlas = FALSE;
++    self->step_frame = 0;
+     nautilus_image_set_texture (self, NULL);
+     g_clear_pointer (&self->source_content_type, g_free);
+     self->source_mtime = 0;
+@@ -718,10 +835,10 @@ real_snapshot (GtkWidget   *widget,
+ 
+     if (status == NAUTILUS_IMAGE_STATUS_THUMBNAIL)
+     {
+-        double width = gdk_texture_get_width (self->texture);
+-        double height = gdk_texture_get_height (self->texture);
++        double width = self->is_step_atlas ? (double) nautilus_step_thumbnail_frame_size () : gdk_texture_get_width (self->texture);
++        double height = self->is_step_atlas ? (double) nautilus_step_thumbnail_frame_size () : gdk_texture_get_height (self->texture);
+         GskRoundedRect rounded_rect;
+-        const float border_radius = 2.0;
++        const float border_radius = self->is_step_atlas ? 10.0 : 2.0;
+ 
+         if (MAX (width, height) != self->size)
+         {
+@@ -736,9 +853,45 @@ real_snapshot (GtkWidget   *widget,
+                                          border_radius);
+         gtk_snapshot_push_rounded_clip (snapshot, &rounded_rect);
+ 
+-        gdk_paintable_snapshot (GDK_PAINTABLE (self->texture),
+-                                GDK_SNAPSHOT (snapshot),
+-                                width, height);
++        if (self->is_step_atlas)
++        {
++            guint column = self->step_frame % NAUTILUS_STEP_COLUMNS;
++            guint row = self->step_frame / NAUTILUS_STEP_COLUMNS;
++            GdkRGBA accent;
++            graphene_matrix_t tint;
++            graphene_vec4_t offset;
++
++            /* Read CSS on every frame so Yaru accent changes apply immediately. */
++            if (nautilus_step_thumbnail_model_color (&accent))
++            {
++                /* The user picked a model color in the preview settings. */
++            }
++            else if (!gtk_style_context_lookup_color (gtk_widget_get_style_context (widget),
++                                                       "accent_bg_color", &accent))
++            {
++                g_autoptr (GdkRGBA) system_accent = adw_style_manager_get_accent_color_rgba (adw_style_manager_get_default ());
++                accent = *system_accent;
++            }
++            graphene_matrix_init_scale (&tint, accent.red, accent.green, accent.blue);
++            graphene_vec4_init (&offset, 0, 0, 0, 0);
++            gtk_snapshot_push_color_matrix (snapshot, &tint, &offset);
++            /* Keep the tint node bounded to one frame, not the entire atlas. */
++            gtk_snapshot_push_clip (snapshot, &GRAPHENE_RECT_INIT (0, 0, width, height));
++            gtk_snapshot_save (snapshot);
++            gtk_snapshot_translate (snapshot, &GRAPHENE_POINT_INIT (-(float) column * width, -(float) row * height));
++            gdk_paintable_snapshot (GDK_PAINTABLE (self->texture), GDK_SNAPSHOT (snapshot),
++                                    width * NAUTILUS_STEP_COLUMNS,
++                                    height * (NAUTILUS_STEP_FRAME_COUNT / NAUTILUS_STEP_COLUMNS));
++            gtk_snapshot_restore (snapshot);
++            gtk_snapshot_pop (snapshot);
++            gtk_snapshot_pop (snapshot);
++        }
++        else
++        {
++            gdk_paintable_snapshot (GDK_PAINTABLE (self->texture),
++                                    GDK_SNAPSHOT (snapshot),
++                                    width, height);
++        }
+ 
+         if (self->size >= NAUTILUS_GRID_ICON_SIZE_SMALL &&
+             nautilus_mime_is_video (self->source_content_type))
+@@ -748,6 +901,16 @@ real_snapshot (GtkWidget   *widget,
+ 
+         /* End rounded clip */
+         gtk_snapshot_pop (snapshot);
++
++        if (self->is_step_atlas)
++        {
++            GdkRGBA border;
++            gtk_widget_get_color (widget, &border);
++            border.alpha *= 0.20;
++            const float widths[4] = { 1, 1, 1, 1 };
++            const GdkRGBA colors[4] = { border, border, border, border };
++            gtk_snapshot_append_border (snapshot, &rounded_rect, widths, colors);
++        }
+     }
+     else if (status == NAUTILUS_IMAGE_STATUS_LOADING)
+     {
+@@ -789,8 +952,8 @@ real_measure (GtkWidget      *widget,
+ 
+     if (status == NAUTILUS_IMAGE_STATUS_THUMBNAIL)
+     {
+-        double width = gdk_texture_get_width (self->texture);
+-        double height = gdk_texture_get_height (self->texture);
++        double width = self->is_step_atlas ? (double) nautilus_step_thumbnail_frame_size () : gdk_texture_get_width (self->texture);
++        double height = self->is_step_atlas ? (double) nautilus_step_thumbnail_frame_size () : gdk_texture_get_height (self->texture);
+ 
+         if (MAX (width, height) != self->size)
+         {
+@@ -823,6 +986,8 @@ nautilus_image_dispose (GObject *object)
+ {
+     NautilusImage *self = NAUTILUS_IMAGE (object);
+ 
++    stop_step_thumbnail (self);
++
+     g_clear_object (&self->source);
+     g_clear_object (&self->texture);
+     g_clear_pointer (&self->source_content_type, g_free);
+@@ -847,6 +1012,8 @@ nautilus_image_class_init (NautilusImageClass *klass)
+ 
+     widget_class->snapshot = real_snapshot;
+     widget_class->measure = real_measure;
++    widget_class->map = real_map;
++    widget_class->unmap = real_unmap;
+ 
+     update_thumbnail_limit ();
+     g_signal_connect_swapped (nautilus_preferences,
+diff --git a/src/nautilus-step-render-client.c b/src/nautilus-step-render-client.c
+new file mode 100644
+index 0000000..728755b
+--- /dev/null
++++ b/src/nautilus-step-render-client.c
+@@ -0,0 +1,142 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#include "nautilus-step-render-client.h"
++#include "nautilus-step-thumbnail.h"
++#include <gio/gunixsocketaddress.h>
++#include <string.h>
++#include <zstd.h>
++
++static GSocketConnection *
++connect_renderer (GSocketClient *client,
++                   GCancellable *cancellable,
++                   GError **error)
++{
++    g_autofree char *path = g_build_filename (g_get_user_runtime_dir (), "step-spin-render.sock", NULL);
++    g_autoptr (GSocketAddress) address = g_unix_socket_address_new (path);
++    return g_socket_client_connect (client, G_SOCKET_CONNECTABLE (address), cancellable, error);
++}
++
++gboolean
++nautilus_step_render_request (const char *source,
++                              const char *destination,
++                              GCancellable *cancellable,
++                              GError **error)
++{
++    g_autoptr (GSocketClient) client = g_socket_client_new ();
++    g_socket_client_set_timeout (client, 90);
++    g_autoptr (GError) connect_error = NULL;
++    g_autoptr (GSocketConnection) connection = connect_renderer (client, cancellable, &connect_error);
++    if (connection == NULL && !g_cancellable_is_cancelled (cancellable))
++    {
++        g_autoptr (GSubprocess) start = g_subprocess_new (G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
++                                                         G_SUBPROCESS_FLAGS_STDERR_SILENCE,
++                                                         error, "/usr/bin/systemctl", "--user", "start",
++                                                         "step-spin-render.service", NULL);
++        if (start == NULL || !g_subprocess_wait_check (start, cancellable, error))
++        {
++            return FALSE;
++        }
++        gint64 deadline = g_get_monotonic_time () + 5 * G_TIME_SPAN_SECOND;
++        do
++        {
++            g_clear_error (&connect_error);
++            connection = connect_renderer (client, cancellable, &connect_error);
++            if (connection != NULL || g_cancellable_is_cancelled (cancellable))
++            {
++                break;
++            }
++            g_usleep (20000);
++        }
++        while (g_get_monotonic_time () < deadline);
++    }
++    if (connection == NULL)
++    {
++        g_propagate_error (error, g_steal_pointer (&connect_error));
++        return FALSE;
++    }
++    GOutputStream *output = g_io_stream_get_output_stream (G_IO_STREAM (connection));
++    GInputStream *input = g_io_stream_get_input_stream (G_IO_STREAM (connection));
++    guint32 lengths[] = { GUINT32_TO_LE (strlen (source)), GUINT32_TO_LE (strlen (destination)) };
++    guint8 reply[5];
++    gsize count;
++    if (!g_output_stream_write_all (output, lengths, sizeof lengths, NULL, cancellable, error) ||
++        !g_output_stream_write_all (output, source, strlen (source), NULL, cancellable, error) ||
++        !g_output_stream_write_all (output, destination, strlen (destination), NULL, cancellable, error) ||
++        !g_input_stream_read_all (input, reply, sizeof reply, &count, cancellable, error))
++    {
++        g_io_stream_close (G_IO_STREAM (connection), NULL, NULL);
++        return FALSE;
++    }
++    if (count != sizeof reply)
++    {
++        g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED, "STEP renderer closed the connection");
++        return FALSE;
++    }
++    guint32 message_length;
++    memcpy (&message_length, reply + 1, sizeof message_length);
++    message_length = GUINT32_FROM_LE (message_length);
++    if (message_length > 4096)
++    {
++        g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid STEP renderer reply");
++        return FALSE;
++    }
++    if (reply[0] != 0)
++    {
++        g_autofree char *message = g_malloc0 (message_length + 1);
++        if (!g_input_stream_read_all (input, message, message_length, &count, cancellable, error))
++        {
++            return FALSE;
++        }
++        g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED, "STEP render failed: %s", message);
++        return FALSE;
++    }
++    return TRUE;
++}
++
++GdkTexture *
++nautilus_step_texture_load (const char *path,
++                             GError **error)
++{
++    g_autoptr (GMappedFile) file = g_mapped_file_new (path, FALSE, error);
++    if (file == NULL)
++    {
++        return NULL;
++    }
++    gsize file_size = g_mapped_file_get_length (file);
++    const guint8 *data = (const guint8 *) g_mapped_file_get_contents (file);
++    guint32 width, height;
++    guint64 byte_size;
++    if (file_size < 24 || memcmp (data, "STPATL04", 8) != 0)
++    {
++        g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid STEP texture header");
++        return NULL;
++    }
++    memcpy (&width, data + 8, 4);
++    memcpy (&height, data + 12, 4);
++    memcpy (&byte_size, data + 16, 8);
++    width = GUINT32_FROM_LE (width);
++    height = GUINT32_FROM_LE (height);
++    byte_size = GUINT64_FROM_LE (byte_size);
++    const guint frame_size = nautilus_step_thumbnail_frame_size ();
++    if (width != frame_size * NAUTILUS_STEP_COLUMNS ||
++        height != frame_size * (NAUTILUS_STEP_FRAME_COUNT / NAUTILUS_STEP_COLUMNS) ||
++        byte_size != (guint64) width * height * 2)
++    {
++        g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid STEP texture size");
++        return NULL;
++    }
++    gpointer pixels = g_try_malloc (byte_size);
++    if (pixels == NULL)
++    {
++        g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NO_SPACE, "No memory for STEP texture");
++        return NULL;
++    }
++    size_t decoded = ZSTD_decompress (pixels, byte_size, data + 24, file_size - 24);
++    if (ZSTD_isError (decoded) || decoded != byte_size)
++    {
++        g_free (pixels);
++        g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid compressed STEP texture");
++        return NULL;
++    }
++    g_autoptr (GBytes) bytes = g_bytes_new_take (pixels, byte_size);
++    return gdk_memory_texture_new (width, height, GDK_MEMORY_G8A8, bytes, width * 2);
++}
+diff --git a/src/nautilus-step-render-client.h b/src/nautilus-step-render-client.h
+new file mode 100644
+index 0000000..5c2f6cf
+--- /dev/null
++++ b/src/nautilus-step-render-client.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#pragma once
++#include <gtk/gtk.h>
++
++gboolean nautilus_step_render_request (const char *source,
++                                       const char *destination,
++                                       GCancellable *cancellable,
++                                       GError **error);
++GdkTexture *nautilus_step_texture_load (const char *path,
++                                        GError **error);
+diff --git a/src/nautilus-step-thumbnail.c b/src/nautilus-step-thumbnail.c
+new file mode 100644
+index 0000000..e3137f6
+--- /dev/null
++++ b/src/nautilus-step-thumbnail.c
+@@ -0,0 +1,186 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#include "nautilus-step-thumbnail.h"
++#include "nautilus-step-render-client.h"
++#include <glib/gstdio.h>
++
++#define STEP_SCHEMA "io.github.lukelmg.StepSpin"
++
++/* A single worker bounds CAD process memory and never blocks the UI thread. */
++static GThreadPool *render_pool;
++
++static GSettings *
++step_settings (void)
++{
++    static GSettings *settings;
++    static gsize once;
++
++    if (g_once_init_enter (&once))
++    {
++        GSettingsSchemaSource *source = g_settings_schema_source_get_default ();
++        g_autoptr (GSettingsSchema) schema = source != NULL ?
++            g_settings_schema_source_lookup (source, STEP_SCHEMA, TRUE) : NULL;
++        if (schema != NULL)
++        {
++            settings = g_settings_new_full (schema, NULL, NULL);
++        }
++        g_once_init_leave (&once, 1);
++    }
++    return settings;
++}
++
++static gint
++step_setting_int (const char *key,
++                  gint        fallback)
++{
++    GSettings *settings = step_settings ();
++    return settings != NULL ? g_settings_get_int (settings, key) : fallback;
++}
++
++static gboolean
++step_setting_bool (const char *key,
++                   gboolean    fallback)
++{
++    GSettings *settings = step_settings ();
++    return settings != NULL ? g_settings_get_boolean (settings, key) : fallback;
++}
++
++gboolean
++nautilus_step_thumbnail_model_color (GdkRGBA *color)
++{
++    GSettings *settings = step_settings ();
++    g_autofree char *text = settings != NULL ? g_settings_get_string (settings, "model-color") : NULL;
++    return text != NULL && *text != '\0' && gdk_rgba_parse (color, text);
++}
++
++gboolean
++nautilus_step_thumbnail_enabled (void)
++{
++    return step_setting_bool ("enabled", TRUE);
++}
++
++guint
++nautilus_step_thumbnail_frame_size (void)
++{
++    return step_setting_int ("resolution", NAUTILUS_STEP_FRAME_SIZE);
++}
++
++guint
++nautilus_step_thumbnail_max_file_mb (void)
++{
++    return step_setting_int ("max-file-size-mb", 256);
++}
++
++guint
++nautilus_step_thumbnail_frame_at_time (gint64 time_us)
++{
++    const gint64 rate = CLAMP (step_setting_int ("frame-rate", NAUTILUS_STEP_FPS), 1, 240);
++    /* Reduce to one loop before multiplication to avoid drift and overflow. */
++    const gint64 loop_us = (G_GINT64_CONSTANT (1000000) * NAUTILUS_STEP_FRAME_COUNT) / rate;
++    return ((time_us % loop_us) * rate) / G_GINT64_CONSTANT (1000000);
++}
++
++gboolean
++nautilus_step_thumbnail_supports (GFile *file)
++{
++    if (file == NULL || !g_file_is_native (file))
++    {
++        return FALSE;
++    }
++    g_autofree char *name = g_file_get_basename (file);
++    g_autofree char *lower = g_ascii_strdown (name, -1);
++    return g_str_has_suffix (lower, ".step") || g_str_has_suffix (lower, ".stp") ||
++           g_str_has_suffix (lower, ".stl");
++}
++
++static void
++render_worker (gpointer data,
++               gpointer user_data)
++{
++    g_autoptr (GTask) task = data;
++    GFile *file = g_task_get_source_object (task);
++    GCancellable *cancellable = g_task_get_cancellable (task);
++    g_autoptr (GError) error = NULL;
++
++    if (g_task_return_error_if_cancelled (task))
++    {
++        return;
++    }
++
++    g_autoptr (GFileInfo) info = g_file_query_info (file,
++                                                    G_FILE_ATTRIBUTE_STANDARD_SIZE ","
++                                                    G_FILE_ATTRIBUTE_TIME_MODIFIED ","
++                                                    G_FILE_ATTRIBUTE_TIME_MODIFIED_USEC,
++                                                    G_FILE_QUERY_INFO_NONE, cancellable, &error);
++    if (info == NULL)
++    {
++        g_task_return_error (task, g_steal_pointer (&error));
++        return;
++    }
++    const guint frame_size = nautilus_step_thumbnail_frame_size ();
++    const guint max_mb = nautilus_step_thumbnail_max_file_mb ();
++    if (g_file_info_get_size (info) > (goffset) max_mb * 1024 * 1024)
++    {
++        g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
++                                 "3D thumbnail file size limit reached");
++        return;
++    }
++    g_autofree char *uri = g_file_get_uri (file);
++    g_autofree char *signature = g_strdup_printf ("v5-ao%d-orbit-%u-720:%s:%" G_GUINT64_FORMAT ":%u:%" G_GOFFSET_FORMAT,
++                                                  step_setting_bool ("ambient-occlusion", TRUE), frame_size,
++                                                  uri,
++                                                  g_file_info_get_attribute_uint64 (info, G_FILE_ATTRIBUTE_TIME_MODIFIED),
++                                                  g_file_info_get_attribute_uint32 (info, G_FILE_ATTRIBUTE_TIME_MODIFIED_USEC),
++                                                  g_file_info_get_size (info));
++    g_autofree char *hash = g_compute_checksum_for_string (G_CHECKSUM_SHA256, signature, -1);
++    g_autofree char *name = g_strconcat (hash, ".stpz", NULL);
++    g_autofree char *atlas = g_build_filename (g_get_user_cache_dir (), "step-spin", "v5", name, NULL);
++    GdkTexture *texture = nautilus_step_texture_load (atlas, NULL);
++
++    if (texture == NULL)
++    {
++        g_autofree char *path = g_file_get_path (file);
++        /* Invalid cache entries are regenerated through the same atomic path. */
++        g_unlink (atlas);
++        if (!nautilus_step_render_request (path, atlas, cancellable, &error))
++        {
++            g_task_return_error (task, g_steal_pointer (&error));
++            return;
++        }
++        texture = nautilus_step_texture_load (atlas, &error);
++    }
++    if (texture == NULL)
++    {
++        g_task_return_error (task, g_steal_pointer (&error));
++    }
++    else if (gdk_texture_get_width (texture) != (int) frame_size * NAUTILUS_STEP_COLUMNS ||
++             gdk_texture_get_height (texture) != (int) frame_size * (NAUTILUS_STEP_FRAME_COUNT / NAUTILUS_STEP_COLUMNS))
++    {
++        g_object_unref (texture);
++        g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid STEP atlas dimensions");
++    }
++    else
++    {
++        g_task_return_pointer (task, texture, g_object_unref);
++    }
++}
++
++void
++nautilus_step_thumbnail_load_async (GFile *file,
++                                    GCancellable *cancellable,
++                                    GAsyncReadyCallback callback,
++                                    gpointer user_data)
++{
++    GTask *task = g_task_new (file, cancellable, callback, user_data);
++    if (render_pool == NULL)
++    {
++        render_pool = g_thread_pool_new (render_worker, NULL, 1, FALSE, NULL);
++    }
++    g_thread_pool_push (render_pool, task, NULL);
++}
++
++GdkTexture *
++nautilus_step_thumbnail_load_finish (GAsyncResult *result,
++                                     GError **error)
++{
++    return g_task_propagate_pointer (G_TASK (result), error);
++}
+diff --git a/src/nautilus-step-thumbnail.h b/src/nautilus-step-thumbnail.h
+new file mode 100644
+index 0000000..cf93400
+--- /dev/null
++++ b/src/nautilus-step-thumbnail.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#pragma once
++
++#include <gtk/gtk.h>
++
++/* Defaults; the live values come from the io.github.lukelmg.StepSpin schema. */
++#define NAUTILUS_STEP_FRAME_SIZE 512
++#define NAUTILUS_STEP_FRAME_COUNT 720
++#define NAUTILUS_STEP_COLUMNS 30
++#define NAUTILUS_STEP_FPS 60
++
++guint nautilus_step_thumbnail_frame_at_time (gint64 time_us);
++gboolean nautilus_step_thumbnail_enabled (void);
++gboolean nautilus_step_thumbnail_model_color (GdkRGBA *color);
++guint nautilus_step_thumbnail_frame_size (void);
++guint nautilus_step_thumbnail_max_file_mb (void);
++gboolean nautilus_step_thumbnail_supports (GFile *file);
++void nautilus_step_thumbnail_load_async (GFile *file,
++                                         GCancellable *cancellable,
++                                         GAsyncReadyCallback callback,
++                                         gpointer user_data);
++GdkTexture *nautilus_step_thumbnail_load_finish (GAsyncResult *result,
++                                                  GError **error);
+diff --git a/src/resources/style.css b/src/resources/style.css
+index 7ba5fa5..d9c6a12 100644
+--- a/src/resources/style.css
++++ b/src/resources/style.css
+@@ -306,6 +306,14 @@ placesview list {
+   filter: none;
+ }
+ 
++.view .nautilus-image.step-thumbnail,
++.nautilus-properties .nautilus-image.step-thumbnail {
++  background: transparent;
++  border-radius: 10px;
++  box-shadow: none;
++  filter: none;
++}
++
+ .nautilus-network-view {
+   -gtk-icon-style: symbolic;
+ }
+diff --git a/test/automated/displayless/meson.build b/test/automated/displayless/meson.build
+index c0228b8..1263355 100644
+--- a/test/automated/displayless/meson.build
++++ b/test/automated/displayless/meson.build
+@@ -1,5 +1,7 @@
+ tracker_sandbox = find_program('localsearch')
+ 
++executable('step-preview-benchmark', 'step-preview-benchmark.c', dependencies: [libnautilus_dep])
++
+ tests = {
+   'test-bookmarks': {},
+   'test-directory': {},
+@@ -25,6 +27,7 @@ tests = {
+   'test-nautilus-search-engine-simple': {},
+   'test-ui-utilities': {},
+   'test-thumbnails': {},
++  'test-step-thumbnail': {},
+ }
+ 
+ foreach test_name, extra_args : tests
+diff --git a/test/automated/displayless/step-preview-benchmark.c b/test/automated/displayless/step-preview-benchmark.c
+new file mode 100644
+index 0000000..8a8c07c
+--- /dev/null
++++ b/test/automated/displayless/step-preview-benchmark.c
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#include "nautilus-step-render-client.h"
++#include "nautilus-step-thumbnail.h"
++#include <glib/gstdio.h>
++
++int
++main (int argc, char **argv)
++{
++    for (int i = 1; i < argc; i++)
++    {
++        g_autofree char *id = g_uuid_string_random ();
++        g_autofree char *name = g_strconcat ("benchmark-", id, ".stpz", NULL);
++        g_autofree char *path = g_build_filename (g_get_user_cache_dir (), "step-spin", "v5", name, NULL);
++        g_autoptr (GError) error = NULL;
++        gint64 start = g_get_monotonic_time ();
++        if (!nautilus_step_render_request (argv[i], path, NULL, &error))
++        {
++            g_printerr ("FAIL: %s: %s\n", argv[i], error->message);
++            return 1;
++        }
++        gint64 rendered = g_get_monotonic_time ();
++        g_autoptr (GdkTexture) texture = nautilus_step_texture_load (path, &error);
++        if (texture == NULL)
++        {
++            g_printerr ("FAIL: %s: %s\n", argv[i], error->message);
++            return 1;
++        }
++        gint64 done = g_get_monotonic_time ();
++        g_print ("%s | render %.3f s | load %.3f s | total %.3f s | %dx%d\n", argv[i],
++                  (rendered - start) / 1000000.0, (done - rendered) / 1000000.0,
++                  (done - start) / 1000000.0,
++                  gdk_texture_get_width (texture), gdk_texture_get_height (texture));
++        g_unlink (path);
++    }
++    return 0;
++}
+diff --git a/test/automated/displayless/test-step-thumbnail.c b/test/automated/displayless/test-step-thumbnail.c
+new file mode 100644
+index 0000000..9dd1fe3
+--- /dev/null
++++ b/test/automated/displayless/test-step-thumbnail.c
+@@ -0,0 +1,223 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#include "nautilus-step-thumbnail.h"
++#include "nautilus-step-render-client.h"
++#include <glib/gstdio.h>
++#include <string.h>
++#include <zstd.h>
++
++static GMainLoop *loop;
++static GdkTexture *result_texture;
++static GError *result_error;
++
++static void
++ready (GObject *source,
++        GAsyncResult *result,
++        gpointer data)
++{
++    result_texture = nautilus_step_thumbnail_load_finish (result, &result_error);
++    g_main_loop_quit (loop);
++}
++
++static void
++load (GFile *file,
++       GCancellable *cancellable)
++{
++    g_clear_object (&result_texture);
++    g_clear_error (&result_error);
++    loop = g_main_loop_new (NULL, FALSE);
++    nautilus_step_thumbnail_load_async (file, cancellable, ready, NULL);
++    g_main_loop_run (loop);
++    g_main_loop_unref (loop);
++}
++
++static void
++test_supported (void)
++{
++    g_autoptr (GFile) step = g_file_new_for_path ("/tmp/example.STEP");
++    g_autoptr (GFile) stp = g_file_new_for_path ("/tmp/example.stp");
++    g_autoptr (GFile) stl = g_file_new_for_path ("/tmp/example.stl");
++    g_autoptr (GFile) upper_stl = g_file_new_for_path ("/tmp/example.STL");
++    g_autoptr (GFile) image = g_file_new_for_path ("/tmp/example.png");
++    g_autoptr (GFile) remote = g_file_new_for_uri ("sftp://example.org/example.step");
++    g_assert_true (nautilus_step_thumbnail_supports (step));
++    g_assert_true (nautilus_step_thumbnail_supports (stp));
++    g_assert_true (nautilus_step_thumbnail_supports (stl));
++    g_assert_true (nautilus_step_thumbnail_supports (upper_stl));
++    g_assert_false (nautilus_step_thumbnail_supports (image));
++    g_assert_false (nautilus_step_thumbnail_supports (remote));
++    g_assert_false (nautilus_step_thumbnail_supports (NULL));
++}
++
++static void
++test_cancelled (void)
++{
++    g_autoptr (GFile) file = g_file_new_for_path ("/tmp/cancelled.step");
++    g_autoptr (GCancellable) cancellable = g_cancellable_new ();
++    g_cancellable_cancel (cancellable);
++    load (file, cancellable);
++    g_assert_null (result_texture);
++    g_assert_error (result_error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
++    g_clear_error (&result_error);
++}
++
++static void
++test_render_and_invalidate (void)
++{
++    const char *sample = g_getenv ("STEP_TEST_SAMPLE");
++    if (sample == NULL)
++    {
++        g_test_skip ("Set STEP_TEST_SAMPLE to test the CAD renderer");
++        return;
++    }
++    g_autoptr (GError) error = NULL;
++    g_autofree char *dir = g_dir_make_tmp ("step-thumbnail-test-XXXXXX", &error);
++    g_assert_no_error (error);
++    g_autofree char *basename = g_path_get_basename (sample);
++    g_autofree char *path = g_build_filename (dir, basename, NULL);
++    g_autoptr (GFile) source = g_file_new_for_path (sample);
++    g_autoptr (GFile) copy = g_file_new_for_path (path);
++    g_assert_true (g_file_copy (source, copy, G_FILE_COPY_NONE, NULL, NULL, NULL, &error));
++    g_assert_no_error (error);
++    load (copy, NULL);
++    g_assert_no_error (result_error);
++    g_assert_nonnull (result_texture);
++    g_assert_cmpint (gdk_texture_get_width (result_texture), ==, NAUTILUS_STEP_FRAME_SIZE * NAUTILUS_STEP_COLUMNS);
++    g_assert_cmpint (gdk_texture_get_height (result_texture), ==, NAUTILUS_STEP_FRAME_SIZE * (NAUTILUS_STEP_FRAME_COUNT / NAUTILUS_STEP_COLUMNS));
++    g_clear_object (&result_texture);
++
++    /* A changed file must not receive the prior successful cached animation. */
++    g_assert_true (g_file_set_contents (path, "invalid STEP data", -1, &error));
++    g_assert_no_error (error);
++    load (copy, NULL);
++    g_assert_null (result_texture);
++    g_assert_error (result_error, G_IO_ERROR, G_IO_ERROR_FAILED);
++    g_clear_error (&result_error);
++    g_assert_true (g_file_delete (copy, NULL, &error));
++    g_assert_no_error (error);
++    g_autoptr (GFile) directory = g_file_new_for_path (dir);
++    g_assert_true (g_file_delete (directory, NULL, &error));
++    g_assert_no_error (error);
++}
++
++static void
++test_frame_timing (void)
++{
++    g_assert_cmpuint (nautilus_step_thumbnail_frame_at_time (0), ==, 0);
++    g_assert_cmpuint (nautilus_step_thumbnail_frame_at_time (16666), ==, 0);
++    g_assert_cmpuint (nautilus_step_thumbnail_frame_at_time (16667), ==, 1);
++    g_assert_cmpuint (nautilus_step_thumbnail_frame_at_time (1000000), ==, 60);
++    g_assert_cmpuint (nautilus_step_thumbnail_frame_at_time (11999999), ==, 719);
++    g_assert_cmpuint (nautilus_step_thumbnail_frame_at_time (12000000), ==, 0);
++    for (guint frame = 0; frame < NAUTILUS_STEP_FRAME_COUNT; frame++)
++    {
++        gint64 time_us = ((gint64) frame * 1000000 + NAUTILUS_STEP_FPS - 1) / NAUTILUS_STEP_FPS;
++        g_assert_cmpuint (nautilus_step_thumbnail_frame_at_time (time_us), ==, frame);
++    }
++}
++
++static void
++test_lossless_cache (void)
++{
++    guint32 width = NAUTILUS_STEP_FRAME_SIZE * NAUTILUS_STEP_COLUMNS;
++    guint32 height = NAUTILUS_STEP_FRAME_SIZE * (NAUTILUS_STEP_FRAME_COUNT / NAUTILUS_STEP_COLUMNS);
++    gsize size = (gsize) width * height * 2;
++    g_autofree guint8 *pixels = g_malloc0 (size);
++    pixels[0] = 53;
++    pixels[1] = 89;
++    pixels[2] = 101;
++    pixels[3] = 255;
++    pixels[size - 2] = 207;
++    pixels[size - 1] = 255;
++    g_autofree guint8 *compressed = g_malloc (ZSTD_compressBound (size));
++    size_t compressed_size = ZSTD_compress (compressed, ZSTD_compressBound (size), pixels, size, 1);
++    g_assert_false (ZSTD_isError (compressed_size));
++    guint8 header[24];
++    memcpy (header, "STPATL04", 8);
++    guint32 width_le = GUINT32_TO_LE (width), height_le = GUINT32_TO_LE (height);
++    guint64 size_le = GUINT64_TO_LE (size);
++    memcpy (header + 8, &width_le, 4);
++    memcpy (header + 12, &height_le, 4);
++    memcpy (header + 16, &size_le, 8);
++    g_autoptr (GString) packed = g_string_new_len ((char *) header, sizeof header);
++    g_string_append_len (packed, (char *) compressed, compressed_size);
++    g_autoptr (GError) error = NULL;
++    g_autofree char *directory = g_dir_make_tmp ("step-cache-test-XXXXXX", &error);
++    g_assert_no_error (error);
++    g_autofree char *path = g_build_filename (directory, "test.stpz", NULL);
++    g_assert_true (g_file_set_contents (path, packed->str, packed->len, &error));
++    g_assert_no_error (error);
++    g_autoptr (GdkTexture) texture = nautilus_step_texture_load (path, &error);
++    g_assert_no_error (error);
++    g_assert_nonnull (texture);
++    g_assert_cmpint (gdk_texture_get_format (texture), ==, GDK_MEMORY_G8A8);
++    g_autoptr (GdkTextureDownloader) downloader = gdk_texture_downloader_new (texture);
++    gdk_texture_downloader_set_format (downloader, GDK_MEMORY_G8A8);
++    gsize stride;
++    g_autoptr (GBytes) decoded = gdk_texture_downloader_download_bytes (downloader, &stride);
++    gsize decoded_size;
++    const void *decoded_pixels = g_bytes_get_data (decoded, &decoded_size);
++    g_assert_cmpuint (stride, ==, width * 2);
++    g_assert_cmpmem (decoded_pixels, decoded_size, pixels, size);
++
++    /* A damaged compressed payload must fail rather than display bad frames. */
++    g_assert_true (g_file_set_contents (path, (char *) header, sizeof header, &error));
++    g_assert_no_error (error);
++    g_autoptr (GdkTexture) corrupt = nautilus_step_texture_load (path, &error);
++    g_assert_null (corrupt);
++    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
++    g_unlink (path);
++    g_rmdir (directory);
++}
++
++static gboolean
++cancel_request (gpointer data)
++{
++    g_cancellable_cancel (G_CANCELLABLE (data));
++    return G_SOURCE_REMOVE;
++}
++
++static void
++test_running_cancellation (void)
++{
++    const char *sample = g_getenv ("STEP_TEST_SAMPLE");
++    if (sample == NULL)
++    {
++        g_test_skip ("Set STEP_TEST_SAMPLE to test active cancellation");
++        return;
++    }
++    g_autoptr (GError) error = NULL;
++    g_autofree char *directory = g_dir_make_tmp ("step-cancel-test-XXXXXX", &error);
++    g_assert_no_error (error);
++    g_autofree char *basename = g_path_get_basename (sample);
++    g_autofree char *path = g_build_filename (directory, basename, NULL);
++    g_autoptr (GFile) source = g_file_new_for_path (sample);
++    g_autoptr (GFile) file = g_file_new_for_path (path);
++    g_assert_true (g_file_copy (source, file, G_FILE_COPY_NONE, NULL, NULL, NULL, &error));
++    g_assert_no_error (error);
++    g_autoptr (GCancellable) cancellable = g_cancellable_new ();
++    g_timeout_add (20, cancel_request, cancellable);
++    load (file, cancellable);
++    g_assert_null (result_texture);
++    g_assert_error (result_error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
++    g_clear_error (&result_error);
++    /* The persistent renderer must accept another request after cancellation. */
++    load (file, NULL);
++    g_assert_no_error (result_error);
++    g_assert_nonnull (result_texture);
++    g_clear_object (&result_texture);
++    g_unlink (path);
++    g_rmdir (directory);
++}
++
++int
++main (int argc, char **argv)
++{
++    g_test_init (&argc, &argv, NULL);
++    g_test_add_func ("/step-thumbnail/support", test_supported);
++    g_test_add_func ("/step-thumbnail/cancellation", test_cancelled);
++    g_test_add_func ("/step-thumbnail/frame-timing", test_frame_timing);
++    g_test_add_func ("/step-thumbnail/lossless-cache", test_lossless_cache);
++    g_test_add_func ("/step-thumbnail/running-cancellation", test_running_cancellation);
++    g_test_add_func ("/step-thumbnail/render-and-invalidate", test_render_and_invalidate);
++    return g_test_run ();
++}

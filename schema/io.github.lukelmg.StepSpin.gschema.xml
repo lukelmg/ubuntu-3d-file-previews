@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="io.github.lukelmg.StepSpin" path="/io/github/lukelmg/StepSpin/">
+    <key name="enabled" type="b">
+      <default>true</default>
+      <summary>Show rotating previews</summary>
+      <description>Render STEP, STP and STL files as rotating previews in Files.</description>
+    </key>
+    <key name="resolution" type="i">
+      <range min="256" max="512"/>
+      <default>512</default>
+      <summary>Frame resolution</summary>
+      <description>Width and height of each preview frame in pixels.</description>
+    </key>
+    <key name="frame-rate" type="i">
+      <range min="30" max="60"/>
+      <default>60</default>
+      <summary>Playback frame rate</summary>
+      <description>Frames per second while the preview rotates.</description>
+    </key>
+    <key name="ambient-occlusion" type="b">
+      <default>true</default>
+      <summary>Ambient occlusion</summary>
+      <description>Darken gaps and corners so parallel faces are easier to tell apart. Changing this renders previews again.</description>
+    </key>
+    <key name="max-file-size-mb" type="i">
+      <range min="16" max="512"/>
+      <default>256</default>
+      <summary>Largest file to preview</summary>
+      <description>Files larger than this many megabytes use the normal file icon.</description>
+    </key>
+    <key name="model-color" type="s">
+      <default>''</default>
+      <summary>Model color</summary>
+      <description>Color of the rotating models as #rrggbb. An empty value uses the system accent color.</description>
+    </key>
+    <key name="cache-limit-mb" type="i">
+      <range min="128" max="4096"/>
+      <default>256</default>
+      <summary>Preview image cache size</summary>
+      <description>Oldest preview images are removed when the cache grows past this size.</description>
+    </key>
+  </schema>
+</schemalist>
